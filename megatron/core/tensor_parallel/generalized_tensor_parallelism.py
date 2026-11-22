@@ -1398,12 +1398,22 @@ def _plan_prefetches(consumes: List[tuple]) -> tuple:
     return prefetches, cold
 
 
+class _PlanUse(NamedTuple):
+    """One recorded consume: ``weight``'s gather, or with ``recompute`` its activation-recompute
+    gather (rowwise, into the weight's own recompute buffer), which a backward plan also holds."""
+
+    weight: "GTPShardedParam"
+    recompute: bool
+
+
 class _PrefetchPlan:
     """One chain's prefetch plan in one direction.
 
     ``consumes``: the consumes between the first and second fence, repeats included (None before
     the first: nothing is recorded in a process that never reaches one), built into a plan by the
-    second fence. Until then, and on graphed chains, the ``next_w`` / ``prev_w`` links prefetch.
+    second fence. The backward plan includes the recompute gathers of activation recompute, which
+    run inside the backward. Until then, and on graphed chains, the ``next_w`` / ``prev_w`` links
+    prefetch (and on graphed chains the ``_recompute_next`` links).
     """
 
     __slots__ = ("consumes", "start_tick", "prefetches", "cold", "cursor")
@@ -1415,32 +1425,37 @@ class _PrefetchPlan:
         self.cold = None  # position issued by the direction's first consume of the iteration
         self.cursor = 0
 
-    def record(self, weight) -> None:
+    def record(self, weight, recompute: bool = False) -> None:
         """Append one consume (the iteration between the first and second fence)."""
         if not self.consumes:
             self.start_tick = _PrefetchPlan.clock
             _PrefetchPlan.clock += 1
-        self.consumes.append(weight)
+        self.consumes.append(_PlanUse(weight, recompute))
 
     def build(self, fwd: bool) -> None:
         """Build ``prefetches`` and ``cold`` from the recorded consumes (see _plan_prefetches)."""
         cache = get_global_GTP_cache()
-        self.prefetches, self.cold = _plan_prefetches(
-            [
+        uses = []
+        for w, recompute in self.consumes:
+            rowwise = fwd or recompute
+            uses.append(
                 (
-                    id(w),
-                    cache.buffer_key(w, fwd),
-                    w._need_weight_prefetch and (fwd or w._need_weight_prefetch_bwd),
+                    (id(w), recompute),
+                    cache.buffer_key(w, rowwise, recompute=recompute),
+                    w._need_weight_prefetch and (rowwise or w._need_weight_prefetch_bwd),
                 )
-                for w in self.consumes
-            ]
-        )
+            )
+        self.prefetches, self.cold = _plan_prefetches(uses)
 
-    def advance(self, weight) -> Optional[int]:
-        """This consume's position, or None if off the list; the first weight restarts it."""
+    def _matches(self, position: int, weight, recompute: bool) -> bool:
+        use = self.consumes[position]
+        return use.weight is weight and use.recompute == recompute
+
+    def advance(self, weight, recompute: bool = False) -> Optional[int]:
+        """This consume's position, or None if off the list; the first use restarts it."""
         position = self.cursor
-        if position >= len(self.consumes) or self.consumes[position] is not weight:
-            if self.consumes[0] is not weight:
+        if position >= len(self.consumes) or not self._matches(position, weight, recompute):
+            if not self._matches(0, weight, recompute):
                 return None
             position = 0
         self.cursor = position + 1
@@ -1460,8 +1475,8 @@ def _issue_cold_starts(fwd: bool, consumer, nvtx_label=None) -> None:
         plan = chain["fwd" if fwd else "bwd"]
         if plan.cold is not None:
             starts.append((plan.start_tick, plan.consumes[plan.cold]))
-    for _, weight in sorted(starts, key=lambda start: start[0]):
-        weight._prefetch_unless_resident(fwd, consumer, nvtx_label)
+    for _, use in sorted(starts, key=lambda start: start[0]):
+        use.weight._prefetch_unless_resident(fwd, consumer, nvtx_label, recompute=use.recompute)
 
 
 def _end_gather_iteration() -> None:
@@ -1938,10 +1953,11 @@ class GTPShardedParam(torch.nn.Parameter):
                 if p._ag_ticket_bwd is None:
                     p._ag_ticket_bwd = cache.reserve(p, dt, fwd=False)
                 out_buffers.append(cache.get(p._ag_ticket_bwd))
-        if not recompute and self._residency_enabled():
-            # Residency: the buffers now hold this gather; a BF16 one serves both directions.
-            direction = None if isinstance(dtypes[0], torch.dtype) else fwd
-            cache.stamp(out_buffers[0], self, direction, ordered=async_op)
+        if self._residency_enabled():
+            # Residency: the buffers now hold this gather; a BF16 one serves both directions. A
+            # recompute buffer is read only by recompute consumes (rowwise).
+            direction = None if isinstance(dtypes[0], torch.dtype) and not recompute else fwd
+            cache.stamp(out_buffers[0], self, direction, ordered=async_op, recompute=recompute)
 
         # 5. Communicate.
         gtp_remat_group = self._cached_gtp_remat_group
@@ -2075,27 +2091,37 @@ class GTPShardedParam(torch.nn.Parameter):
             return _holds_gather(get_global_GTP_cache().stamp_of(self, fwd), self, fwd)
         return self._prefetch_handle is not None or getattr(self, "_already_ag_drained", False)
 
-    def _prefetch_unless_resident(self, fwd: bool, consumer, nvtx_label=None) -> None:
-        """Prefetch this weight on an eager chain, unless its buffers already hold it or
-        ``consumer`` is reading one of them (its GEMM is not queued yet).
+    def _prefetch_unless_resident(
+        self, fwd: bool, consumer, nvtx_label=None, recompute: bool = False
+    ) -> None:
+        """Prefetch this weight on an eager chain (its recompute gather if ``recompute``), unless
+        its buffers already hold it or ``consumer`` is reading one of them (its GEMM is not
+        queued yet).
         """
-        stamp = get_global_GTP_cache().stamp_of(self, fwd)
+        fwd = fwd or recompute  # a recompute gather is rowwise
+        stamp = get_global_GTP_cache().stamp_of(self, fwd, recompute=recompute)
         if _holds_gather(stamp, self, fwd) or (stamp is not None and stamp.param is consumer):
             return
-        _, handle = self._all_gather_weight(async_op=True, fwd=fwd, nvtx_label=nvtx_label)
-        self._prefetch_handle = handle
+        _, handle = self._all_gather_weight(
+            async_op=True, fwd=fwd, nvtx_label=nvtx_label, recompute=recompute
+        )
+        if recompute:
+            self._recompute_prefetch_handle = handle
+        else:
+            self._prefetch_handle = handle
 
-    def _advance_prefetch_plan(self, fwd: bool) -> tuple:
+    def _advance_prefetch_plan(self, fwd: bool, recompute: bool = False) -> tuple:
         """``(plan, position)`` of this consume on a built prefetch plan, else ``(None, None)``.
-        Between the first and second fence the consume is recorded instead.
+        Between the first and second fence the consume is recorded instead. A recompute consume
+        runs inside the backward and is a use on the backward plan.
         """
         if not self._residency_enabled():
             return None, None
         plan = self._get_chain_state(self.chain_id)["fwd" if fwd else "bwd"]
         if plan.prefetches is None:
-            plan.record(self)
+            plan.record(self, recompute)
             return None, None
-        return plan, plan.advance(self)
+        return plan, plan.advance(self, recompute)
 
     def _issue_planned_prefetches(self, plan, position, fwd: bool, nvtx_label=None) -> None:
         """Issue the all-gathers the plan assigns to this consume, and at the direction's first
@@ -2104,7 +2130,34 @@ class GTPShardedParam(torch.nn.Parameter):
         if _COLD_START_DUE["fwd" if fwd else "bwd"]:
             _issue_cold_starts(fwd, self, nvtx_label)
         for target in plan.prefetches.get(position, ()):
-            plan.consumes[target]._prefetch_unless_resident(fwd, self, nvtx_label)
+            use = plan.consumes[target]
+            use.weight._prefetch_unless_resident(fwd, self, nvtx_label, recompute=use.recompute)
+
+    def _planned_recompute_gather(self, nvtx_label=None):
+        """A recompute consume on an eager chain, planned as a use of the backward plan.
+
+        Reads the weight's recompute buffer if it holds this weight's gather (residency), else
+        gathers on demand, which is all that happens before the plan exists (the first two
+        iterations). Then issues what the backward plan assigns to this use.
+        """
+        stamp = get_global_GTP_cache().stamp_of(self, True, recompute=True)
+        if self._residency_enabled() and _holds_gather(stamp, self, True):
+            result = self._get_recompute_prefetched_weight()
+        else:
+            # A first gather reserves the buffer, keyed apart from that of the previous weight to
+            # reserve one, so consecutive recompute uses alternate between two buffers and a
+            # one-ahead prefetch never overwrites the weight still being read.
+            cursor = type(self)._get_recompute_chain_state(self.chain_id)
+            first = self._ag_ticket_recompute is None
+            result = self._all_gather_weight_on_demand(
+                True, recompute=True, recompute_prev=cursor["last_weight"]
+            )
+            if first:
+                cursor["last_weight"] = self
+        plan, position = self._advance_prefetch_plan(False, recompute=True)
+        if plan is not None:
+            self._issue_planned_prefetches(plan, position, False, nvtx_label)
+        return result
 
     def _get_prefetched_weight(self, fwd):
         # Stale-read guard: state must reflect an AG issued for this cycle;
@@ -2289,11 +2342,16 @@ class GTPShardedParam(torch.nn.Parameter):
         Returns:
             weight_total
         """
-        # During an activation-recompute forward (runs in backward), route consume +
-        # prefetch through the recompute-forward chain on its own _recompute_* slot
-        # (see __init__) instead of the fwd/bwd chains; lazy-built below.
+        # During an activation-recompute forward (runs in backward), the gather goes to the
+        # weight's own _recompute_* slot (see __init__). An eager chain plans it as a use of the
+        # backward plan; a graphed chain routes consume + prefetch through the recompute-forward
+        # chain, lazy-built below.
         in_recompute = in_activation_recompute_phase()
         use_recompute_chain = in_recompute and GTP_CONFIG.weight_prefetch
+        if use_recompute_chain and not (
+            _chain_is_graphed(self.chain_id) or torch.cuda.is_current_stream_capturing()
+        ):
+            return self._planned_recompute_gather(nvtx_label)
 
         # Reaching a forward gather proves the previous backward finished, so the chains it
         # built are complete. Mirrors flush_link_tables, which fires on the first backward AG.
@@ -3282,33 +3340,38 @@ class GTPWeightCache:
     # grouped weight's tickets are always reserved, filled and released together, expert by
     # expert, and its cache keys differ only in expert_idx, so expert k's buffer is shared with
     # another group's exactly when the anchors' buffers are: the anchor's stamp stands for all.
-    def stamp(self, buffer, param, direction, ordered: bool) -> None:
-        """Record that ``buffer`` now holds ``param``'s gather (``direction`` None: both).
-        Unless ``ordered`` (async: queued behind the previous gather on the chain's AG stream),
-        first wait for the previous holder's in-flight gather.
+    def stamp(self, buffer, param, direction, ordered: bool, recompute: bool = False) -> None:
+        """Record that ``buffer`` now holds ``param``'s gather (``direction`` None: both;
+        ``recompute``: a recompute buffer). Unless ``ordered`` (async: queued behind the previous
+        gather on the chain's AG stream), first wait for the previous holder's in-flight gather.
+        Recompute buffers are keyed apart, so their previous holder's gather is a recompute one.
         """
         previous = self._stamps.get(id(buffer))
         if not ordered and previous is not None:
-            previous.param.ag_event.wait()
+            holder = previous.param
+            (holder._recompute_ag_event if recompute else holder.ag_event).wait()
         self._stamps[id(buffer)] = _GatherStamp(param, direction)
 
-    def _slot(self, param, fwd: bool) -> Optional[_TicketSlot]:
+    def _slot(self, param, fwd: bool, recompute: bool = False) -> Optional[_TicketSlot]:
+        if recompute:
+            return self._slots.get(param._ag_ticket_recompute)
         return self._slots.get(param._ag_ticket_fwd if fwd else param._ag_ticket_bwd)
 
-    def stamp_of(self, param, fwd: bool) -> Optional[_GatherStamp]:
-        """The stamp of ``param``'s gather buffer in this direction, or None."""
-        slot = self._slot(param, fwd)
+    def stamp_of(self, param, fwd: bool, recompute: bool = False) -> Optional[_GatherStamp]:
+        """The stamp of ``param``'s gather buffer in this direction (``recompute``: its recompute
+        buffer), or None."""
+        slot = self._slot(param, fwd, recompute)
         return None if slot is None or slot.buf is None else self._stamps.get(id(slot.buf))
 
     def clear_residency(self) -> None:
         """Forget every stamp: the shards are about to change."""
         self._stamps.clear()
 
-    def buffer_key(self, param, fwd: bool):
-        """Identity of ``param``'s gather buffer in this direction, for the plan: the buffer if
-        allocated, else its cache key (one key, one buffer).
+    def buffer_key(self, param, fwd: bool, recompute: bool = False):
+        """Identity of ``param``'s gather buffer in this direction (``recompute``: its recompute
+        buffer), for the plan: the buffer if allocated, else its cache key (one key, one buffer).
         """
-        slot = self._slot(param, fwd)
+        slot = self._slot(param, fwd, recompute)
         if slot is None:
             return id(param)
         return slot.key if slot.buf is None else id(slot.buf)

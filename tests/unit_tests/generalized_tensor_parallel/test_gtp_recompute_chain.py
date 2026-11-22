@@ -1,11 +1,13 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Regression tests for the GTP recompute-forward prefetch chain.
+"""Regression tests for the GTP recompute-forward gathers.
 
-Weights re-gathered during an activation-recompute forward form their own chain and prefetch one
-node ahead, so two adjacent nodes sharing a gather buffer is a data race: the prefetch of node
-i+1 overwrites the weight node i is still reading. In training that shows up as silently wrong
-recomputed activations, exploding grad norm, then NaN.
+Weights re-gathered during an activation-recompute forward gather into their own recompute
+buffers and are prefetched one ahead: on an eager chain as uses of the chain's backward plan, on a
+graphed chain along the recompute-forward links. Either way, two consecutive recompute weights
+sharing a gather buffer is a data race: the prefetch of the next one overwrites the weight still
+being read. In training that shows up as silently wrong recomputed activations, exploding grad
+norm, then NaN.
 
 The buffer tests are the regression guard. The clobber is a stream race, so a numerical test
 only trips when the timing lines up -- removing the parity fails the buffer tests but not the
@@ -13,8 +15,11 @@ numerical one at this size. TestGroupedDoubleBuffer asserts cache keys for the s
 
 Test groups
 -----------
-TestGTPRecomputeChainBuffers         - adjacent recompute nodes never share a gather buffer
+TestGTPRecomputeChainBuffers         - consecutive recompute weights never share a gather buffer
 TestGTPRecomputeCorrectness          - recompute reproduces the non-recompute dgrad and wgrads
+TestGTPRecomputePlan                 - past the fences, the planned recompute gathers reproduce
+                                       all-synchronous GTP bit for bit and gather nothing on
+                                       demand
 TestGroupedGTPRecomputeChainBuffers  - same invariant per expert on a grouped chain
 """
 
@@ -123,7 +128,7 @@ def _forward_backward(layers, x, recompute):
 
 
 def _worker_adjacent_nodes_use_distinct_buffers(rank, world_size, port):
-    """Every adjacent pair of recompute-chain nodes must gather into different buffers."""
+    """Every two consecutive recompute weights must gather into different buffers."""
     torch.manual_seed(0)
     gtp_module.reset_gtp_state()
     layers = _build_layers(world_size)
@@ -132,25 +137,17 @@ def _worker_adjacent_nodes_use_distinct_buffers(rank, world_size, port):
     x = torch.randn(8, HIDDEN, dtype=DTYPE, device="cuda", requires_grad=True)
     dist.broadcast(x, src=0)
 
-    # First pass builds the chain (all gathers on demand); the second uses it.
+    # The first pass reserves the recompute buffers (all gathers on demand); the second reuses them.
     for _ in range(2):
         _forward_backward(layers, x, recompute=True)
 
-    chain = []
-    node = recomputed[-1].weight
-    while node is not None and node._recompute_prev is not None:
-        node = node._recompute_prev
-    while node is not None:
-        chain.append(node)
-        node = node._recompute_next
-
-    assert len(chain) == NUM_LAYERS, f"recompute chain has {len(chain)} nodes, want {NUM_LAYERS}"
-
+    # Backward recomputes the layers last first.
+    chain = [layer.weight for layer in reversed(recomputed)]
     addrs = [_recompute_buffer_addr(w) for w in chain]
     assert all(a is not None for a in addrs), f"unallocated recompute buffer: {addrs}"
     shared = [i for i in range(len(addrs) - 1) if addrs[i] == addrs[i + 1]]
     assert not shared, (
-        f"recompute-chain nodes {shared} share a gather buffer with their successor "
+        f"recompute weights {shared} share a gather buffer with the next one recomputed "
         f"(addrs={[hex(a) for a in addrs]}); the one-ahead prefetch would clobber the weight "
         "still being read"
     )
@@ -216,6 +213,118 @@ class TestGTPRecomputeCorrectness:
 
 
 # ---------------------------------------------------------------------------
+# Planned recompute gathers (eager chains past the fences)
+# ---------------------------------------------------------------------------
+
+
+def _forward_backward_recompute(layers, x, repeat):
+    """``_forward_backward`` with every square layer recomputed, then (``repeat``) layer 0
+    applied and recomputed once more, so one weight has two recompute consumes per backward."""
+    recomputed, spacers = layers
+
+    def recomputed_gemm(layer, inp):
+        checkpoint = CheckpointWithoutOutput()
+        y = checkpoint.checkpoint(lambda t, l=layer: l(t), inp)
+        out = torch.nn.functional.gelu(y)
+        checkpoint.discard_output_and_register_recompute(out)
+        return out
+
+    h = x
+    for layer, (spacer_down, spacer_up) in zip(recomputed, spacers):
+        h = recomputed_gemm(layer, h)
+        h = torch.nn.functional.gelu(spacer_down(h))
+        h = torch.nn.functional.gelu(spacer_up(h))
+    if repeat:
+        h = recomputed_gemm(recomputed[0], h)
+    h.float().sum().backward()
+    return x.grad.detach().clone()
+
+
+def _worker_recompute_plan_matches_sync(rank, world_size, port, repeat):
+    """Overlapped GTP must reproduce all-synchronous GTP bit for bit with planned recompute.
+
+    On an eager chain a recompute consume reads its recompute buffer only if the buffer's stamp
+    names its gather, and from the second fence the recompute gathers are uses of the backward
+    plan: prefetched one gather ahead in backward order, the first one by the plan's cold start.
+    Both phases run the same layers, data and three iterations, with an optimizer-like shard
+    update after each fence (so a gather read across a fence would be stale); only
+    ``weight_prefetch`` and ``async_reduction`` differ. The synchronous phase gathers on demand
+    into the forward buffer and reduce-scatters inline, so it has none of the machinery under
+    test. The third (planned) iteration is compared.
+
+    ``repeat`` recomputes layer 0 twice per backward. Without it, the planned iteration must
+    gather nothing on demand in recompute, the first recompute gather included.
+    """
+    P = gtp_module.GTPShardedParam
+    config = gtp_module.GTP_CONFIG
+    original_on_demand = P._all_gather_weight_on_demand
+    recompute_on_demand = []
+
+    def on_demand(self, fwd, recompute=False, recompute_prev=None):
+        if recompute:
+            recompute_on_demand.append(id(self))
+        return original_on_demand(self, fwd, recompute, recompute_prev)
+
+    saved = (config.weight_prefetch, config.async_reduction)
+    results = {}
+    try:
+        P._all_gather_weight_on_demand = on_demand
+        for phase, overlap in (("sync_ref", False), ("overlap", True)):
+            config.weight_prefetch = config.async_reduction = overlap
+            torch.manual_seed(0)
+            gtp_module.reset_gtp_state()
+            layers = _build_layers(world_size)
+            recomputed, spacers = layers
+            all_layers = recomputed + [m for pair in spacers for m in pair]
+            gtp_module.classify_gtp_remat_chains(torch.nn.ModuleList(all_layers))
+            x = torch.randn(8, HIDDEN, dtype=DTYPE, device="cuda")
+            dist.broadcast(x, src=0)
+            for iteration in range(3):
+                _zero_grads(layers)
+                recompute_on_demand.clear()
+                dgrad = _forward_backward_recompute(layers, x.clone().requires_grad_(), repeat)
+                gtp_module.wait_for_gtp_grad_reduction_on_current_stream()
+                if iteration < 2:
+                    # After the fence, like an optimizer step: no buffer may keep serving a gather.
+                    with torch.no_grad():
+                        for layer in all_layers:
+                            layer.weight.add_(1e-2)
+            results[phase] = (
+                dgrad,
+                [layer.weight.main_grad.clone() for layer in all_layers],
+                list(recompute_on_demand),
+            )
+            if overlap:
+                plan = P._chain_state[recomputed[0].weight.chain_id]["bwd"]
+                assert plan.prefetches is not None, "backward plan never built"
+                assert any(use.recompute for use in plan.consumes), "no recompute use planned"
+    finally:
+        P._all_gather_weight_on_demand = original_on_demand
+        config.weight_prefetch, config.async_reduction = saved
+
+    dgrad_ref, grads_ref, _ = results["sync_ref"]
+    dgrad, grads, on_demand_rc = results["overlap"]
+    assert torch.equal(dgrad, dgrad_ref), "input grad differs from all-synchronous GTP"
+    differ = [i for i, (g, g_ref) in enumerate(zip(grads, grads_ref)) if not torch.equal(g, g_ref)]
+    assert not differ, (
+        f"wgrads of layers {differ} differ from all-synchronous GTP: a recompute consume read a "
+        "buffer that did not hold its weight's current gather"
+    )
+    if not repeat:
+        assert not on_demand_rc, (
+            f"{len(on_demand_rc)} recompute gathers went on demand in the planned iteration; the "
+            "backward plan (cold start included) should have prefetched every one"
+        )
+
+
+class TestGTPRecomputePlan:
+    @pytest.mark.parametrize("repeat", [False, True], ids=["single", "repeat"])
+    def test_recompute_plan_matches_sync(self, repeat):
+        _requires_multi_gpu(4)
+        _run_distributed(_worker_recompute_plan_matches_sync, 4, repeat)
+
+
+# ---------------------------------------------------------------------------
 # Grouped (routed-expert) recompute chains
 # ---------------------------------------------------------------------------
 
@@ -277,8 +386,8 @@ def _worker_grouped_adjacent_nodes_use_distinct_buffers(rank, world_size, port):
 
     chain = [blocks[i].weight0 for i in sorted(RECOMPUTED_BLOCKS)]
     assert all(
-        a._recompute_initialized for a in chain
-    ), "grouped weights never gathered under recompute -- the chain was not built"
+        a._ag_ticket_recompute is not None for a in chain
+    ), "grouped weights never gathered under recompute -- no recompute buffer was reserved"
 
     failures = []
     for expert in range(NUM_GEMMS):

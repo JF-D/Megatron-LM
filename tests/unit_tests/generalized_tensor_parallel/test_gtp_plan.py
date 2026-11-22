@@ -188,3 +188,21 @@ def test_plan_cursor_follows_restarts_and_skips():
     assert plan.advance(b) == 1
     # The first weight out of turn restarts the list.
     assert plan.advance(a) == 0
+
+
+def test_plan_cursor_tells_a_recompute_use_from_a_backward_use():
+    # A backward plan holds the recompute gathers too: the same weight's recompute use and
+    # backward use are different consumes (different buffers), in backward order.
+    a, b = object(), object()
+    plan = _PrefetchPlan()
+    plan.consumes = []
+    for w, recompute in ((a, True), (a, False), (b, True), (b, False)):
+        plan.record(w, recompute)
+    plan.prefetches = {}
+    assert [plan.advance(a, True), plan.advance(a, False)] == [0, 1]
+    # The backward use where the recompute use is due: off the list, the cursor stays.
+    assert plan.advance(b, False) is None and plan.cursor == 2
+    assert [plan.advance(b, True), plan.advance(b, False)] == [2, 3]
+    # Only the first use (a's recompute use) restarts the list.
+    assert plan.advance(a, False) is None
+    assert plan.advance(a, True) == 0
