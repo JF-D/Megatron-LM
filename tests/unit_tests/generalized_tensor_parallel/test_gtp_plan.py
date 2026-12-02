@@ -206,3 +206,39 @@ def test_plan_cursor_tells_a_recompute_use_from_a_backward_use():
     # Only the first use (a's recompute use) restarts the list.
     assert plan.advance(a, False) is None
     assert plan.advance(a, True) == 0
+
+
+@pytest.mark.parametrize("seed", range(30))
+def test_when_free_lists_never_read_a_clobbered_buffer(seed):
+    rng = random.Random(seed)
+    names = [f"w{i}" for i in range(rng.randint(2, 8))]
+    buffers = {n: f"b{rng.randint(0, 3)}" for n in names}
+    pinned = {n for n in names if rng.random() < 0.2}
+    consumes = _recorded([rng.choice(names) for _ in range(rng.randint(1, 50))], buffers, pinned)
+    prefetches, _ = _plan_prefetches(consumes, when_free=True)
+    _replay(consumes, prefetches)
+    points = sorted(_issue_points(prefetches).items())
+    assert [p for _, p in points] == sorted(p for _, p in points)
+
+
+def test_backward_with_recompute_issues_a_layer_ahead():
+    # Backward of two layers with in_proj recomputed: out(i) rc(i) in(i) out(i-1) rc(i-1) in(i-1).
+    # Recompute uses gather into their own buffers. One ahead, in(i)'s gather would be issued at
+    # rc(i), behind one recompute GEMM; when free, it goes out at the first consume, like the rest.
+    order = ["o1", "r1", "i1", "o0", "r0", "i0"]
+    consumes = _recorded(order)
+    one = _issue_points(_plan_prefetches(consumes)[0])
+    prefetches, _ = _plan_prefetches(consumes, when_free=True)
+    free = _issue_points(prefetches)
+    assert one[2] == 1 and free[2] == 0
+    assert one[4] == 3 and free[4] == 0
+    _replay(consumes, prefetches)
+
+
+def test_when_free_issues_once_the_buffer_is_free():
+    # c shares a's buffer: its gather waits only for a's read (consume 0), not for b's or x's.
+    consumes = _recorded("abxc", buffers={"c": "a"})
+    assert _issue_points(_plan_prefetches(consumes)[0]) == {1: 0, 2: 1, 3: 2}
+    prefetches, _ = _plan_prefetches(consumes, when_free=True)
+    assert _issue_points(prefetches) == {1: 0, 2: 0, 3: 1}
+    _replay(consumes, prefetches)

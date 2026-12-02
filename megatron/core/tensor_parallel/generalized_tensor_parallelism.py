@@ -1365,7 +1365,7 @@ def _init_gtp_runtime_attrs(obj):
     obj._cached_gtp_remat_group = None
 
 
-def _plan_prefetches(consumes: List[tuple]) -> tuple:
+def _plan_prefetches(consumes: List[tuple], when_free: bool = False) -> tuple:
     """Prefetch schedule of one direction's recorded consumes (pure).
 
     Simulating what each buffer holds, a use whose weight is still in its buffer is resident: no
@@ -1374,8 +1374,13 @@ def _plan_prefetches(consumes: List[tuple]) -> tuple:
     use order; on demand if that is j itself or the weight must not be prefetched. For single
     consumes in distinct (neighbour) buffers this is the default ``next_w`` link.
 
+    With ``when_free``, the previous gathering use no longer bounds the issue point: a gather is
+    issued as soon as its buffer is free, still in use order. The issue order (the all-gather
+    stream's order) stays the use order; only the issue time moves earlier.
+
     Args:
         consumes: ``(weight key, buffer key, prefetchable)`` per consume, in order.
+        when_free: issue each gather once its buffer is free instead of one gather ahead.
 
     Returns:
         ``(prefetches, cold)``: ``prefetches[p]`` lists the consumes whose gather consume p issues;
@@ -1383,15 +1388,20 @@ def _plan_prefetches(consumes: List[tuple]) -> tuple:
         it).
     """
     holder, last_read, prefetches = {}, {}, {}
-    cold = previous = None
+    cold = first = previous = None  # first / latest gathering use so far
+    last_at = -1  # latest issue point (keeps use order)
     for j, (weight, buffer, prefetchable) in enumerate(consumes):
         if holder.get(buffer) != weight:
             if prefetchable and previous is None:
                 cold = j
             elif prefetchable:
-                at = max(previous, last_read.get(buffer, -1) + 1)
+                anchor = first if when_free else previous
+                at = max(anchor, last_read.get(buffer, -1) + 1, last_at)
                 if at < j:
                     prefetches.setdefault(at, []).append(j)
+                    last_at = at
+            if first is None:
+                first = j
             previous = j
             holder[buffer] = weight
         last_read[buffer] = j
@@ -1445,7 +1455,10 @@ class _PrefetchPlan:
                     w._need_weight_prefetch and (rowwise or w._need_weight_prefetch_bwd),
                 )
             )
-        self.prefetches, self.cold = _plan_prefetches(uses)
+        # The backward plan holds the recompute uses too, so one gather ahead in its order would
+        # leave a backward gather only its own recompute forward to hide behind: issue each
+        # backward gather as soon as its buffer is free.
+        self.prefetches, self.cold = _plan_prefetches(uses, when_free=not fwd)
 
     def _matches(self, position: int, weight, recompute: bool) -> bool:
         use = self.consumes[position]
@@ -1467,8 +1480,9 @@ class _PrefetchPlan:
 _COLD_START_DUE: Dict[str, bool] = {"fwd": False, "bwd": False}
 
 
-def _issue_cold_starts(fwd: bool, consumer, nvtx_label=None) -> None:
-    """Issue every planned list's first gather in this direction, in recording order."""
+def _issue_cold_starts(fwd: bool, reading, nvtx_label=None) -> None:
+    """Issue every planned list's first gather in this direction, in recording order.
+    ``reading``: the buffer the issuing consume reads (see _prefetch_unless_resident)."""
     _COLD_START_DUE["fwd" if fwd else "bwd"] = False
     starts = []
     for chain in GTPShardedParam._chain_state.values():
@@ -1476,7 +1490,7 @@ def _issue_cold_starts(fwd: bool, consumer, nvtx_label=None) -> None:
         if plan.cold is not None:
             starts.append((plan.start_tick, plan.consumes[plan.cold]))
     for _, use in sorted(starts, key=lambda start: start[0]):
-        use.weight._prefetch_unless_resident(fwd, consumer, nvtx_label, recompute=use.recompute)
+        use.weight._prefetch_unless_resident(fwd, reading, nvtx_label, recompute=use.recompute)
 
 
 def _end_gather_iteration() -> None:
@@ -2092,15 +2106,20 @@ class GTPShardedParam(torch.nn.Parameter):
         return self._prefetch_handle is not None or getattr(self, "_already_ag_drained", False)
 
     def _prefetch_unless_resident(
-        self, fwd: bool, consumer, nvtx_label=None, recompute: bool = False
+        self, fwd: bool, reading, nvtx_label=None, recompute: bool = False
     ) -> None:
         """Prefetch this weight on an eager chain (its recompute gather if ``recompute``), unless
-        its buffers already hold it or ``consumer`` is reading one of them (its GEMM is not
-        queued yet).
+        its buffer already holds it or is ``reading``, the buffer the issuing consume reads (its
+        GEMM is not queued yet). Compared by buffer, not by weight: a weight's backward consume
+        does not read its recompute buffer.
         """
         fwd = fwd or recompute  # a recompute gather is rowwise
-        stamp = get_global_GTP_cache().stamp_of(self, fwd, recompute=recompute)
-        if _holds_gather(stamp, self, fwd) or (stamp is not None and stamp.param is consumer):
+        cache = get_global_GTP_cache()
+        stamp = cache.stamp_of(self, fwd, recompute=recompute)
+        slot = cache._slot(self, fwd, recompute)
+        if _holds_gather(stamp, self, fwd) or (
+            reading is not None and slot is not None and slot.buf is reading
+        ):
             return
         _, handle = self._all_gather_weight(
             async_op=True, fwd=fwd, nvtx_label=nvtx_label, recompute=recompute
@@ -2127,11 +2146,14 @@ class GTPShardedParam(torch.nn.Parameter):
         """Issue the all-gathers the plan assigns to this consume, and at the direction's first
         consume of the iteration every planned list's cold start.
         """
+        own = plan.consumes[position]
+        own_slot = get_global_GTP_cache()._slot(self, fwd or own.recompute, own.recompute)
+        reading = None if own_slot is None else own_slot.buf
         if _COLD_START_DUE["fwd" if fwd else "bwd"]:
-            _issue_cold_starts(fwd, self, nvtx_label)
+            _issue_cold_starts(fwd, reading, nvtx_label)
         for target in plan.prefetches.get(position, ()):
             use = plan.consumes[target]
-            use.weight._prefetch_unless_resident(fwd, self, nvtx_label, recompute=use.recompute)
+            use.weight._prefetch_unless_resident(fwd, reading, nvtx_label, recompute=use.recompute)
 
     def _planned_recompute_gather(self, nvtx_label=None):
         """A recompute consume on an eager chain, planned as a use of the backward plan.
